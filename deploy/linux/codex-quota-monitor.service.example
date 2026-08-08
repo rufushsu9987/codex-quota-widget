@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync Codex quota snapshot to Cloudflare
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/codex-quota-monitor/env
+Environment=CODEX_BIN=/home/YOUR_USER/.local/bin/codex
+ExecStart=/usr/bin/node /ABSOLUTE/PATH/codex-quota-monitor/collector/collector.mjs
+
+[Install]
+WantedBy=default.target

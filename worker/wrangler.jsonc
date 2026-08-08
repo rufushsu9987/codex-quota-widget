@@ -1,0 +1,24 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "codex-quota-monitor",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-08-08",
+	"workers_dev": true,
+	"kv_namespaces": [
+		{
+			"binding": "QUOTA_KV",
+			"id": "1511fbadebdd44c2a8b3d7b71c9c6e57",
+			"remote": true
+		}
+	],
+	"secrets": {
+		"required": [
+			"INGEST_TOKEN",
+			"READ_TOKEN"
+		]
+	},
+	"observability": {
+		"enabled": true,
+		"head_sampling_rate": 1
+	}
+}
