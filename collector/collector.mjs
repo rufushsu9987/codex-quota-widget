@@ -240,7 +240,7 @@ export function normalizeRateLimits(result, collectedAt = new Date()) {
   };
 }
 
-async function readCodexRateLimits() {
+export async function readCodexRateLimits() {
   const client = new CodexRpcClient();
   try {
     await client.request("initialize", {

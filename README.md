@@ -98,6 +98,14 @@ QUOTA_DRY_RUN=1 node collector.mjs
 node collector.mjs
 ```
 
+Collector 只負責 Cloudflare 同步，不會改寫 RunCat 的本機資料。若要讓 RunCat Neo 使用同一套 App Server 額度讀取邏輯，另外安裝獨立的本機排程：
+
+```bash
+./deploy/macos/install-runcat.sh
+```
+
+它只會寫入 `~/.codex/runcat-usage.json`，每 15 分鐘更新一次，常規 `Codex` 額度會排在其他 bucket 前面。
+
 驗證 Worker：
 
 ```bash

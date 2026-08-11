@@ -8,6 +8,7 @@
   },
   "scripts": {
     "collect": "node collector.mjs",
-    "test": "node --test collector.test.mjs"
+    "runcat": "node runcat.mjs",
+    "test": "node --test collector.test.mjs runcat.test.mjs"
   }
 }
