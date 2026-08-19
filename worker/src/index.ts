@@ -1,10 +1,13 @@
-const SNAPSHOT_KEY = "codex:quota:latest";
 const MAX_BODY_BYTES = 32 * 1024;
 const encoder = new TextEncoder();
 
 interface JsonRecord {
   [key: string]: unknown;
 }
+
+type ProviderId = "codex" | "supergrok";
+
+type SnapshotSource = "codex-app-server" | "supergrok-manual";
 
 interface WindowSnapshot {
   kind: "primary" | "secondary";
@@ -36,7 +39,8 @@ interface LimitSnapshot {
 
 interface StoredSnapshot {
   schemaVersion: 1;
-  source: "codex-app-server";
+  provider: ProviderId;
+  source: SnapshotSource;
   collectedAt: string;
   storedAt: string;
   account: { planType: string | null };
@@ -45,6 +49,11 @@ interface StoredSnapshot {
   limits: LimitSnapshot[];
 }
 
+const SNAPSHOT_KEYS: Record<ProviderId, string> = {
+  codex: "quota:codex:latest",
+  supergrok: "quota:supergrok:latest",
+};
+
 export default {
   async fetch(request, env): Promise<Response> {
     try {
@@ -52,7 +61,7 @@ export default {
 
       if (url.pathname === "/healthz") {
         if (request.method !== "GET") return methodNotAllowed(["GET"]);
-        return json({ ok: true, service: "codex-quota-monitor" });
+        return json({ ok: true, service: "ai-quota-monitor", providers: ["codex", "supergrok"] });
       }
 
       if (url.pathname === "/api/ingest") {
@@ -77,9 +86,14 @@ export default {
         const snapshot = sanitizeSnapshot(input);
         if (!snapshot) return errorJson(400, "invalid_snapshot");
 
-        await env.QUOTA_KV.put(SNAPSHOT_KEY, JSON.stringify(snapshot));
+        await env.QUOTA_KV.put(SNAPSHOT_KEYS[snapshot.provider], JSON.stringify(snapshot));
         return json(
-          { ok: true, collectedAt: snapshot.collectedAt, storedAt: snapshot.storedAt },
+          {
+            ok: true,
+            provider: snapshot.provider,
+            collectedAt: snapshot.collectedAt,
+            storedAt: snapshot.storedAt,
+          },
           202,
         );
       }
@@ -88,18 +102,32 @@ export default {
         if (request.method !== "GET") return methodNotAllowed(["GET"]);
         if (!isAuthorized(request, env.READ_TOKEN)) return unauthorized();
 
-        const snapshot = await env.QUOTA_KV.get<StoredSnapshot>(SNAPSHOT_KEY, "json");
-        if (!snapshot) return errorJson(404, "snapshot_not_found");
+        const providerParam = url.searchParams.get("provider");
+        if (providerParam) {
+          const provider = cleanProvider(providerParam);
+          if (!provider) return errorJson(400, "invalid_provider");
+          const snapshot = await readSnapshot(env, provider);
+          if (!snapshot) return errorJson(404, "snapshot_not_found");
+          return json(withAge(snapshot), 200, noStoreHeaders());
+        }
 
-        const collectedAtMs = Date.parse(snapshot.collectedAt);
-        const ageSeconds = Number.isFinite(collectedAtMs)
-          ? Math.max(0, Math.floor((Date.now() - collectedAtMs) / 1_000))
-          : null;
+        const providers = await Promise.all(
+          (["codex", "supergrok"] as ProviderId[]).map(async (provider) => {
+            const snapshot = await readSnapshot(env, provider);
+            return snapshot ? withAge(snapshot) : null;
+          }),
+        );
+
+        const available = providers.filter((value): value is StoredSnapshot & { ageSeconds: number | null } => value !== null);
+        if (available.length === 0) return errorJson(404, "snapshot_not_found");
 
         return json(
-          { ...snapshot, ageSeconds },
+          {
+            schemaVersion: 1,
+            providers: Object.fromEntries(available.map((snapshot) => [snapshot.provider, snapshot])),
+          },
           200,
-          { "cache-control": "private, no-store, max-age=0" },
+          noStoreHeaders(),
         );
       }
 
@@ -117,6 +145,31 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
+async function readSnapshot(env: Env, provider: ProviderId): Promise<StoredSnapshot | null> {
+  const current = await env.QUOTA_KV.get<StoredSnapshot>(SNAPSHOT_KEYS[provider], "json");
+  if (current) return current;
+
+  // Backward compatibility for installations created before multi-provider storage.
+  if (provider === "codex") {
+    const legacy = await env.QUOTA_KV.get<StoredSnapshot>("codex:quota:latest", "json");
+    if (legacy) return { ...legacy, provider: "codex" };
+  }
+
+  return null;
+}
+
+function withAge(snapshot: StoredSnapshot): StoredSnapshot & { ageSeconds: number | null } {
+  const collectedAtMs = Date.parse(snapshot.collectedAt);
+  const ageSeconds = Number.isFinite(collectedAtMs)
+    ? Math.max(0, Math.floor((Date.now() - collectedAtMs) / 1_000))
+    : null;
+  return { ...snapshot, ageSeconds };
+}
+
+function noStoreHeaders(): Record<string, string> {
+  return { "cache-control": "private, no-store, max-age=0" };
+}
+
 function isAuthorized(request: Request, secret: string): boolean {
   const actual = request.headers.get("authorization") ?? "";
   return timingSafeEqual(actual, `Bearer ${secret}`);
@@ -128,7 +181,6 @@ function timingSafeEqual(a: string, b: string): boolean {
   const length = Math.max(aBytes.byteLength, bBytes.byteLength);
   let difference = aBytes.byteLength ^ bBytes.byteLength;
 
-  // Cloudflare Workers 的 Web Crypto 沒有 timingSafeEqual；遍歷完整長度且不提前返回。
   for (let index = 0; index < length; index += 1) {
     difference |= (aBytes[index] ?? 0) ^ (bBytes[index] ?? 0);
   }
@@ -137,8 +189,16 @@ function timingSafeEqual(a: string, b: string): boolean {
 }
 
 function sanitizeSnapshot(input: unknown): StoredSnapshot | null {
-  if (!isRecord(input)) return null;
-  if (input.schemaVersion !== 1 || input.source !== "codex-app-server") return null;
+  if (!isRecord(input) || input.schemaVersion !== 1) return null;
+
+  const source = cleanSource(input.source);
+  if (!source) return null;
+
+  const provider = cleanProvider(input.provider) ?? providerForSource(source);
+  if (!provider) return null;
+
+  if (source === "codex-app-server" && provider !== "codex") return null;
+  if (source === "supergrok-manual" && provider !== "supergrok") return null;
 
   const collectedAt = cleanIsoDate(input.collectedAt);
   if (!collectedAt) return null;
@@ -167,7 +227,8 @@ function sanitizeSnapshot(input: unknown): StoredSnapshot | null {
 
   return {
     schemaVersion: 1,
-    source: "codex-app-server",
+    provider,
+    source,
     collectedAt,
     storedAt: new Date().toISOString(),
     account: { planType },
@@ -240,6 +301,22 @@ function sanitizeWindow(input: unknown): WindowSnapshot | null {
   };
 }
 
+function providerForSource(source: SnapshotSource): ProviderId | null {
+  if (source === "codex-app-server") return "codex";
+  if (source === "supergrok-manual") return "supergrok";
+  return null;
+}
+
+function cleanProvider(value: unknown): ProviderId | null {
+  if (value === "codex" || value === "supergrok") return value;
+  return null;
+}
+
+function cleanSource(value: unknown): SnapshotSource | null {
+  if (value === "codex-app-server" || value === "supergrok-manual") return value;
+  return null;
+}
+
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -274,7 +351,7 @@ function unauthorized(): Response {
   return json(
     { ok: false, error: "unauthorized" },
     401,
-    { "www-authenticate": 'Bearer realm="codex-quota-monitor"' },
+    { "www-authenticate": 'Bearer realm="ai-quota-monitor"' },
   );
 }
 
